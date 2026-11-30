@@ -89,8 +89,23 @@ ask_port() {
   fi
 }
 
+ask_reality_target() {
+  while :; do
+    printf '  › REALITY 目标域名 [addons.mozilla.org]：' > /dev/tty
+    if ! IFS= read -r DOMAIN < /dev/tty; then
+      fail '无法读取 REALITY 目标域名，请在交互式终端中重新执行。'
+    fi
+    DOMAIN=${DOMAIN:-addons.mozilla.org}
+    if [ "${#DOMAIN}" -le 253 ] && printf '%s\n' "$DOMAIN" |
+        LC_ALL=C grep -Eq '^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$'; then
+      DOMAIN=$(printf '%s' "$DOMAIN" | LC_ALL=C tr 'A-Z' 'a-z')
+      return
+    fi
+    printf '  请输入域名，例如 addons.mozilla.org，可留空使用默认值。\n' > /dev/tty
+  done
+}
+
 make_initial_config() {
-  DOMAIN="www.apple.com"
   UUID="78c3760d-daa3-4027-a278-f5d8fe015554"
   PRIVATE_KEY="yDhLeC8fLfEX6mls4gEZPCMshJm9HboURhXTaZaxR1o"
   SHORT_ID="5e10da8e6afc9978"
@@ -619,6 +634,7 @@ main() {
 
   if interrupted_first_install || [ ! -f /opt/xray/config.json ]; then
     ask_port
+    ask_reality_target
     make_initial_config
   else
     ok '检测到已有安装，将保留现有端口和用户'
