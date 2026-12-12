@@ -4,6 +4,7 @@
 import argparse
 import base64
 import binascii
+from collections import Counter
 from copy import deepcopy
 from contextlib import contextmanager
 import fcntl
@@ -176,6 +177,70 @@ def wait_for_listener(ports, timeout=12):
     raise ValueError(f"Xray 未在规定时间内监听 TCP {port_list}。")
 
 
+def service_state(manager):
+    if manager == "openrc":
+        code = command("rc-service", "xray", "status", timeout=5, check=False, quiet=True).returncode
+        return {0: "运行中", 3: "已停止", 4: "停止中", 8: "启动中", 16: "未激活",
+                32: "已崩溃", 64: "失去监管"}.get(code, "状态未知")
+    query = subprocess.run(
+        ("systemctl", "is-active", "xray.service"), capture_output=True, text=True,
+        timeout=5, stdin=subprocess.DEVNULL,
+    )
+    return {"active": "运行中", "inactive": "已停止", "failed": "运行失败",
+            "activating": "启动中", "deactivating": "停止中",
+            "reloading": "重载中"}.get(query.stdout.strip(), "状态未知")
+
+
+def checked_running(manager):
+    for attempt in range(5):
+        if attempt:
+            time.sleep(0.25)
+        state = service_state(manager)
+        if state in ("运行中", "已停止"):
+            return state == "运行中"
+        if state not in ("启动中", "停止中", "重载中"):
+            break
+    check = "rc-service xray status" if manager == "openrc" else "systemctl status xray"
+    raise ValueError(f"Xray {state}，暂不修改配置。请执行 {check} 检查，或在菜单选择 7 重启。")
+
+
+def validate_config(binary, path, progress):
+    result = subprocess.run(
+        (str(binary), "run", "-test", "-c", str(path)), capture_output=True,
+        text=True, errors="replace", stdin=subprocess.DEVNULL, timeout=15,
+    )
+    lines = (result.stdout + "\n" + result.stderr).splitlines()
+    diagnostic = f"可在本机执行 {binary} run -test -c {path} 查看详情。"
+    if result.returncode:
+        reason = next((line for line in reversed(lines) if line.strip()), "未返回诊断信息")
+        reason = re.sub(r"(?i)\b(?:vless|ss)://\S+|[a-zA-Z0-9_-]{32,}|"
+                        r"(?i:\b(?:password|privatekey|shortids?|id)\b).*", "[已隐藏]", reason)
+        reason = "".join(ch for ch in reason if ch.isprintable())[:240]
+        raise ValueError(f"配置校验失败（退出码 {result.returncode}）{reason}")
+    warnings = [line for line in lines if "[warning]" in line.lower()]
+    if warnings:
+        labels = set()
+        for line in warnings:
+            if "non-443" in line:
+                labels.add("非 443 监听端口存在封锁风险")
+            elif "Choosing" in line and "target" in line:
+                labels.add("所选 REALITY 目标存在封锁风险")
+            elif "deprecated" in line:
+                labels.add("部分功能已弃用")
+            else:
+                labels.add("请核对 Xray 警告")
+        progress(f"! 校验通过，{len(warnings)} 条警告 · " + "，".join(sorted(labels)))
+        if path == CONFIG:
+            progress(diagnostic)
+        else:
+            progress(f"  生效后可执行 {BINARY} run -test -c {CONFIG} 查看详情。")
+
+
+def restart_command():
+    return (("rc-service", "xray", "restart") if service_manager() == "openrc"
+            else ("systemctl", "restart", "xray"))
+
+
 def restart_and_check(restart, port, progress):
     progress("正在重启 Xray 服务并检查监听…")
     command(*restart)
@@ -183,63 +248,113 @@ def restart_and_check(restart, port, progress):
     progress("✓ Xray 服务已重启，监听端口已就绪。")
 
 
-def save(config, original, port, progress):
-    manager = service_manager()
-    if manager == "openrc":
-        restart = ("rc-service", "xray", "restart")
-        status = ("rc-service", "xray", "status")
-    else:
-        restart = ("systemctl", "restart", "xray")
-        status = ("systemctl", "is-active", "--quiet", "xray")
+def sync_root():
+    fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
+
+def durable_replace(path, data):
+    with tempfile.NamedTemporaryFile(dir=ROOT, prefix=".xy-", delete=False) as out:
+        tmp = Path(out.name)
+        try:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(tmp, path)
+        sync_root()
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def clear_pending():
+    (ROOT / ".users-pending.json").unlink()
+    sync_root()
+
+
+def recover_users(progress):
+    """Called only while holding the exclusive installer lock."""
+    pending = ROOT / ".users-pending.json"
+    if not pending.exists():
+        return
+    backup = ROOT / "config.previous.json"
+    if any(path.is_symlink() for path in (pending, backup, CONFIG)):
+        raise ValueError("恢复文件不能是符号链接。")
+    record = json.loads(pending.read_bytes())
+    original = backup.read_bytes()
+    current_hash = sha256(CONFIG.read_bytes()).hexdigest()
+    if (sha256(original).hexdigest() != record["old"]
+            or current_hash not in (record["old"], record["new"])):
+        raise ValueError("备份或配置已被其他程序修改，已暂停恢复，请检查 config.previous.json。")
+    progress("上次修改尚未确认，正在恢复原配置与服务…")
+    if current_hash != record["old"]:
+        durable_replace(CONFIG, original)
+    command(*restart_command())
+    wait_for_listener([record["port"]])
+    clear_pending()
+    progress("✓ 已恢复原配置和监听。")
+
+
+def save(config, original, port, progress):
+    if config == json.loads(original):
+        return False
+    data = (json.dumps(config, ensure_ascii=False, indent=2) + "\n").encode()
     with tempfile.TemporaryDirectory(prefix=".users-", dir=ROOT) as directory:
         candidate = Path(directory) / "config.json"
-        previous = Path(directory) / "config.previous.json"
-        candidate.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n",
-                             encoding="utf-8")
+        candidate.write_bytes(data)
         progress("正在验证配置…")
-        command(str(BINARY), "run", "-test", "-c", str(candidate), timeout=15)
-        state = command(*status, timeout=5, check=False, quiet=True).returncode
-        stopped_states = (3, 16, 32, 64) if manager == "openrc" else (3,)
-        if state != 0 and state not in stopped_states:
-            raise ValueError("无法确认 Xray 的运行状态，请检查服务后再试。")
-        previous.write_bytes(original)
-        os.replace(previous, ROOT / previous.name)
-        if state != 0:
-            os.replace(candidate, CONFIG)
-            return
+        validate_config(BINARY, candidate, progress)
+    running = checked_running(service_manager())
+    if CONFIG.read_bytes() != original:
+        raise ValueError("配置已在校验期间变化，请重试。")
+    durable_replace(ROOT / "config.previous.json", original)
+    if not running:
+        durable_replace(CONFIG, data)
+        progress("! 服务已停止，仅保存配置，启动后生效。")
+        return True
 
+    record = dict(old=sha256(original).hexdigest(), new=sha256(data).hexdigest(), port=port)
+    durable_replace(ROOT / ".users-pending.json", json.dumps(record).encode())
+    try:
+        durable_replace(CONFIG, data)
+        restart_and_check(restart_command(), port, progress)
+    except SERVICE_ERRORS + (KeyboardInterrupt,) as original_error:
         try:
-            os.replace(candidate, CONFIG)
-            restart_and_check(restart, port, progress)
-        except SERVICE_ERRORS + (KeyboardInterrupt,) as original_error:
-            if candidate.exists():
-                raise
-            try:
-                previous.write_bytes(original)
-                os.replace(previous, CONFIG)
-                command(*restart)
-                wait_for_listener([port])
-            except SERVICE_ERRORS + (KeyboardInterrupt,) as rollback_error:
-                raise ValueError(
-                    f"应用配置失败（{original_error or '操作已中断'}）。"
-                    f"回滚检查也失败（{rollback_error or '操作已中断'}）。"
-                    f"上一份配置可在 {ROOT / previous.name} 找到。"
-                ) from None
+            recover_users(lambda message: None)
+        except SERVICE_ERRORS + (KeyboardInterrupt,) as rollback_error:
             raise ValueError(
-                f"应用配置失败（{original_error or '操作已中断'}）。已恢复原配置和监听。"
+                f"应用配置失败（{original_error or '操作已中断'}）。"
+                f"回滚未完成（{rollback_error or '操作已中断'}）。"
+                f"已保留 {ROOT / 'config.previous.json'}，请排查后再次运行 xy。"
             ) from None
+        raise ValueError(
+            f"应用配置失败（{original_error or '操作已中断'}）。已恢复原配置和监听。"
+        ) from None
+    clear_pending()
+    return True
 
 
 def manage(action, name=None, progress=lambda message: None, expected_id=None,
            expected_config=None, selected_ids=None, outbound=None):
     os.umask(0o077)
-    read_only = action in ("list", "list-links", "snapshot")
-    with operation_lock(shared=read_only):
+    read_only = action in ("list", "list-links", "snapshot", "summary")
+    pending = ROOT / ".users-pending.json"
+    shared = read_only and not pending.exists()
+    with operation_lock(shared=shared):
         if INSTALL_TRANSACTION.exists() or INSTALL_TRANSACTION.is_symlink():
             raise ValueError("上次安装或升级尚未完成，请重新运行安装脚本以恢复。")
         if UNINSTALL_PENDING.exists() or UNINSTALL_PENDING.is_symlink():
             raise ValueError("卸载尚未完成，请先通过 xy 菜单继续卸载。")
+        if pending.exists():
+            if shared:
+                raise ValueError("上次修改尚未确认，请再次运行 xy 完成恢复。")
+            recover_users(progress)
         original = CONFIG.read_bytes()
         config = json.loads(original)
         inbounds = [item for item in config["inbounds"]
@@ -248,20 +363,21 @@ def manage(action, name=None, progress=lambda message: None, expected_id=None,
             raise ValueError("配置必须恰好包含一个 VLESS 入站。")
         if action == "restart":
             port = inbounds[0]["port"]
-            command(str(BINARY), "run", "-test", "-c", str(CONFIG), timeout=15)
-            restart = (("rc-service", "xray", "restart") if service_manager() == "openrc"
-                       else ("systemctl", "restart", "xray"))
-            restart_and_check(restart, port, progress)
+            validate_config(BINARY, CONFIG, progress)
+            restart_and_check(restart_command(), port, progress)
             return
         clients = inbounds[0]["settings"]["clients"]
+        if action == "summary":
+            return inbounds[0]["port"], len(clients)
         if action == "snapshot":
             return config, sha256(original).hexdigest()
         if action == "egress":
             if sha256(original).hexdigest() != expected_config:
                 raise ValueError("配置已被其他操作修改，请重新选择用户。")
-            apply_egress(config, inbounds[0], selected_ids, outbound)
+            if not apply_egress(config, inbounds[0], selected_ids, outbound):
+                return "配置未变化，已跳过写入和重启。"
             save(config, original, inbounds[0]["port"], progress)
-            return "出口配置已保存。"
+            return "已恢复原始路由。" if outbound is None else "出口配置已保存。"
         if action == "list":
             return clients
         if action == 'list-links':
@@ -276,7 +392,7 @@ def manage(action, name=None, progress=lambda message: None, expected_id=None,
             if len(clients) == 1:
                 raise ValueError("至少保留一名用户。")
             clients.remove(matches[0])
-            remove_egress_users(config, {name})
+            remove_egress_users(config, inbounds[0], {name})
             result = f"已删除 {name}。"
         else:
             if matches:
@@ -474,6 +590,12 @@ def uninstall():
             raise ValueError("上次安装或升级尚未完成，请重新运行安装脚本以恢复。")
         if ROOT.is_symlink() or service.is_symlink() or UNINSTALL_PENDING.is_symlink():
             raise ValueError("安装目录、服务文件或卸载记录异常，已取消卸载。")
+        marker = ROOT / ".installer-owned"
+        if marker.is_symlink() or (marker.exists() and (
+                not marker.is_file() or marker.read_text(encoding="utf-8").strip() != OWNER)):
+            raise ValueError("安装目录归属标记不匹配，已取消卸载。")
+        if (ROOT / ".users-pending.json").exists():
+            raise ValueError("用户配置尚未恢复，请先运行 xy list 处理。")
         pending = UNINSTALL_PENDING.is_file()
         if pending and UNINSTALL_PENDING.read_text(encoding="utf-8").strip() != OWNER:
             raise ValueError("卸载记录内容异常，已取消卸载。")
@@ -484,6 +606,19 @@ def uninstall():
             if (f"command={BINARY}" not in definition
                     and not any(line.startswith(f"ExecStart={BINARY} run ") for line in definition)):
                 raise ValueError(f"服务文件未指向 {BINARY}，已取消卸载。")
+            known = {"xray", "config.json", "config.previous.json", "server-address",
+                     "server-ip.cache", ".installer-owned", ".users.lock"}
+            extra = sorted(repr(item.name) for item in ROOT.iterdir() if item.name not in known)
+            if not marker.exists() and not pending:
+                if not (xy_is_owned() and CONFIG.is_file() and BINARY.is_file()):
+                    raise ValueError("无法确认旧版安装归属，已取消卸载。")
+                print(color("旧版安装没有归属标记，请核对安装目录。", "33"))
+            if extra:
+                print(color("还将删除额外文件或目录：" + "、".join(extra), "33"))
+            if (extra or not marker.exists()) and not pending:
+                if input("确认清空整个目录请输入 /opt/xray，回车取消：").strip() != str(ROOT):
+                    print("已取消卸载。")
+                    return False
             print(color("正在停止服务并取消开机自启…", "36"), flush=True)
             command(*stop)
             if manager == "systemd" or Path("/etc/runlevels/default/xray").is_symlink():
@@ -663,53 +798,123 @@ def parse_exit_link(link):
     return {"protocol": "vless", "settings": settings, "streamSettings": stream}
 
 
-def remove_egress_users(config, names):
+def managed_rule(rule, inbound):
+    # Preserve custom rules even when they refer to an xy-created outbound.
+    return (bool(inbound.get("tag"))
+            and set(rule) == {"type", "inboundTag", "user", "outboundTag"}
+            and rule.get("type") == "field"
+            and rule.get("inboundTag") == [inbound["tag"]]
+            and isinstance(rule.get("user"), list) and bool(rule["user"])
+            and all(isinstance(name, str) and name for name in rule["user"])
+            and re.fullmatch(EGRESS_PREFIX + r"[0-9a-f]{32}", rule.get("outboundTag") or ""))
+
+
+def egress_index(config, inbound):
+    index = {}
+    for rule in config.get("routing", {}).get("rules", []):
+        if managed_rule(rule, inbound):
+            for name in rule["user"]:
+                index.setdefault(name, rule["outboundTag"])
+    return index
+
+
+def remove_egress_users(config, inbound, names, keep=None):
+    if not names:
+        return False
     rules = config.get("routing", {}).get("rules", [])
+    removed = set()
     retained = []
     for rule in rules:
-        if rule.get("outboundTag", "").startswith(EGRESS_PREFIX):
-            rule["user"] = [name for name in rule.get("user", []) if name not in names]
+        if managed_rule(rule, inbound) and not names.isdisjoint(rule["user"]):
+            removed.add(rule["outboundTag"])
+            rule["user"] = [name for name in rule["user"] if name not in names]
             if not rule["user"]:
                 continue
         retained.append(rule)
-    if "routing" in config:
-        config["routing"]["rules"] = retained
-    referenced = {rule.get("outboundTag") for rule in retained}
-    config["outbounds"] = [item for item in config.get("outbounds", [])
-                           if not item.get("tag", "").startswith(EGRESS_PREFIX)
-                           or item["tag"] in referenced]
+    if not removed:
+        return False
+    config["routing"]["rules"] = retained
+    # Keep the default outbound, external references (including chained
+    # outbounds) and any possible selector matches in custom balancers.
+    if config["routing"].get("balancers") or config.get("observatory") or config.get("burstObservatory"):
+        return True
+    outbounds = config.get("outbounds", [])
+    referenced = set()
+
+    def collect(value):
+        if isinstance(value, dict):
+            for child in value.values():
+                collect(child)
+        elif isinstance(value, list):
+            for child in value:
+                collect(child)
+        elif isinstance(value, str) and value in removed:
+            referenced.add(value)
+
+    for key, value in config.items():
+        if key != "outbounds":
+            collect(value)
+    for item in outbounds:
+        collect({key: value for key, value in item.items() if key != "tag"})
+    if outbounds:
+        config["outbounds"] = [
+            item for i, item in enumerate(outbounds)
+            if not i or item.get("tag") not in removed or item.get("tag") == keep
+            or item.get("tag") in referenced or item.get("protocol") not in {"vless", "shadowsocks"}
+        ]
+    return True
 
 
 def apply_egress(config, inbound, selected_ids, outbound):
     if not config.get("outbounds"):
         raise ValueError("原配置缺少默认出口，请先检查 outbounds。")
     clients = inbound["settings"]["clients"]
+    selected_ids = set(selected_ids)
     selected = [client for client in clients if client["id"] in selected_ids]
-    if not selected or len(selected) != len(set(selected_ids)):
+    if not selected or len(selected) != len(selected_ids):
         raise ValueError("选中的用户已变更，请重新选择。")
-    all_names = [client.get("email") for entry in config["inbounds"]
-                 for client in entry.get("settings", {}).get("clients", [])
-                 if client.get("email")]
+    if inbound.get("tag") and sum(item.get("tag") == inbound["tag"]
+                                  for item in config["inbounds"]) != 1:
+        raise ValueError("入站 tag 重复，无法按用户配置出口。")
+    counts = Counter(client.get("email") for entry in config["inbounds"]
+                     for client in entry.get("settings", {}).get("clients", []))
     names = []
     for client in selected:
         name = client.get("email")
-        if name and all_names.count(name) != 1:
+        if name and counts[name] != 1:
             raise ValueError("用户名重复，请先调整配置中的 email。")
         if not name:
+            if outbound is None:
+                continue
             name = "user-" + str(uuid.uuid4())
             client["email"] = name
         names.append(name)
-    remove_egress_users(config, set(names))
+    if outbound is None:
+        return remove_egress_users(config, inbound, set(names))
     if not inbound.get("tag"):
         inbound["tag"] = "xy-inbound-" + uuid.uuid4().hex
-    if sum(item.get("tag") == inbound["tag"] for item in config["inbounds"]) != 1:
-        raise ValueError("入站 tag 重复，无法按用户配置出口。")
-    exit_config = deepcopy(outbound)
-    exit_config["tag"] = EGRESS_PREFIX + uuid.uuid4().hex
-    config.setdefault("outbounds", []).append(exit_config)
-    rule = {"type": "field", "inboundTag": [inbound["tag"]],
-            "user": names, "outboundTag": exit_config["tag"]}
-    config.setdefault("routing", {}).setdefault("rules", []).insert(0, rule)
+
+    index = egress_index(config, inbound)
+    managed = set(index.values())
+    identical = {
+        item["tag"] for item in config["outbounds"][1:]
+        if item.get("tag") in managed
+        and {k: v for k, v in item.items() if k != "tag"} == outbound
+    }
+    changed = [name for name in names if index.get(name) not in identical]
+    if not changed:
+        return False
+    target = min(identical) if identical else EGRESS_PREFIX + uuid.uuid4().hex
+    remove_egress_users(config, inbound, set(changed), keep=target)
+    if not identical:
+        config["outbounds"].append(dict(deepcopy(outbound), tag=target))
+    rules = config.setdefault("routing", {}).setdefault("rules", [])
+    if rules and managed_rule(rules[0], inbound) and rules[0]["outboundTag"] == target:
+        rules[0]["user"].extend(changed)
+    else:
+        rules.insert(0, {"type": "field", "inboundTag": [inbound["tag"]],
+                         "user": changed, "outboundTag": target})
+    return True
 
 
 def describe_egress(outbound):
@@ -718,7 +923,8 @@ def describe_egress(outbound):
     address = endpoint["address"]
     if ":" in address:
         address = f"[{address}]"
-    return f"{outbound['protocol']} / {address}:{endpoint['port']}"
+    protocol = "SS" if outbound["protocol"] == "shadowsocks" else "VLESS"
+    return f"{protocol} · {address}:{endpoint['port']}"
 
 
 def configure_egress():
@@ -726,31 +932,47 @@ def configure_egress():
     inbound = next(item for item in config["inbounds"] if item.get("protocol") == "vless")
     users = inbound["settings"]["clients"]
     print(color("\n── 为用户配置出口 ──\n", "36"))
-    display_users(users)
     exits = {item.get("tag"): item for item in config.get("outbounds", [])}
+    bindings = egress_index(config, inbound)
+    width = min(22, max([10] + [len(user.get("email") or "") for user in users]))
+    print(color("  编号  用户名" + " " * (width - 6) + "  当前出口", "36"))
     for index, user in enumerate(users, 1):
-        tag = next((rule["outboundTag"] for rule in config.get("routing", {}).get("rules", [])
-                    if rule.get("outboundTag", "").startswith(EGRESS_PREFIX)
-                    and user.get("email") in rule.get("user", [])), "原配置")
-        description = describe_egress(exits[tag]) if tag in exits else "原配置"
-        print(f"  {index}. 当前出口  {description}")
+        tag = bindings.get(user.get("email"))
+        desc = "原配置"
+        if tag:
+            desc = describe_egress(exits[tag]) if tag in exits else "出口缺失"
+        name = user.get("email") or "未命名"
+        spaces = max(0, width - (len(name) if name.isascii() else len(name) * 2))
+        print(f"  {index:>4}  {name}{' ' * spaces}  {desc}")
+    print(f"\n  共 {len(users)} 位用户。")
     if not users:
         print("当前没有可配置出口的用户。")
         return
-    selected = input("\n输入走新出口的用户编号，以空格或逗号分隔；留空回车选择全部当前用户：").strip()
+    selected = input("\n  › 用户编号（空格或逗号分隔，回车选择全部当前用户）：").strip()
     choices = {str(index): user for index, user in enumerate(users, 1)}
     numbers = set(re.split(r"[\s,，]+", selected)) if selected else set(choices)
     if not numbers.issubset(choices):
         raise ValueError("用户编号无效。")
     selected_users = [user for index, user in choices.items() if index in numbers]
-    link = input("粘贴 vless:// 或 ss:// 出口链接，回车取消：").strip()
-    if not link:
+    print("\n  1. 设置或更换出口\n  2. 恢复原始路由\n  0. 返回")
+    action = input("\n  › 请选择 [0–2]，回车返回：").strip()
+    if action in ("0", ""):
         return
-    outbound = parse_exit_link(link)
-    print(f"\n  出口  {describe_egress(outbound)}")
+    if action == "1":
+        link = input("  › 粘贴 vless:// 或 ss:// 出口链接，回车取消：").strip()
+        if not link:
+            return
+        outbound = parse_exit_link(link)
+        print(f"\n  出口  {describe_egress(outbound)}")
+    elif action == "2":
+        outbound = None
+        print("\n  恢复原始路由，仅解除所选用户的 xy 出口绑定。")
+    else:
+        raise ValueError("请选择 0、1 或 2。")
     if len(selected_users) == len(users):
         print(f"  范围  全部当前用户（共 {len(users)} 人）")
-    print("  用户  " + ", ".join(user.get("email") or "未命名（将自动命名）" for user in selected_users))
+    unnamed = "未命名（将自动命名）" if outbound is not None else "未命名"
+    print("  用户  " + ", ".join(user.get("email") or unnamed for user in selected_users))
     if len(selected_users) < len(users):
         print("  未选中的用户保留现有规则。")
     if input("\n确认应用？输入 y 确认，回车取消：").strip().lower() != "y":
@@ -758,22 +980,52 @@ def configure_egress():
         return
     message = manage("egress", expected_config=revision,
                      selected_ids=[user["id"] for user in selected_users], outbound=outbound,
-                     progress=lambda text: print(color(text, "36"), flush=True))
+                     progress=show_progress)
     print(color("\n✓ " + message, "32"))
+
+
+def show_progress(text):
+    code = "33" if text.startswith("!") else "32" if text.startswith("✓") else "36"
+    print(color("  " + text, code), flush=True)
+
+
+def menu_header():
+    print(color("\n  ── Xray · 管理中心 ──────────────────", "36"))
+    try:
+        port, count = manage("summary", progress=show_progress)
+        manager = service_manager()
+        state = service_state(manager)
+        if manager == "openrc":
+            boot = "已启用" if Path("/etc/runlevels/default/xray").is_symlink() else "已关闭"
+        else:
+            code = command("systemctl", "is-enabled", "--quiet", "xray.service",
+                           timeout=3, check=False, quiet=True).returncode
+            boot = {0: "已启用", 1: "已关闭"}.get(code, "未知")
+        status = color("● " + state, "32" if state == "运行中" else "33")
+        print(f"\n  服务状态    {status}    开机自启  {boot}")
+        print(f"  监听端口    {port}/TCP    用户数量  {count}")
+    except ERRORS as error:
+        print(color(f"\n  ! {error}", "33"))
+    print(color("\n  ── 用户管理 ──", "36"))
+    print("    1. 查看所有用户及链接\n    2. 新增用户\n    3. 给原有用户命名\n    4. 删除用户")
+    print(color("\n  ── 出口管理 ──", "36"))
+    print("    5. 配置用户出口")
+    print(color("\n  ── 服务管理 ──", "36"))
+    print("    7. 重启 Xray 服务")
+    print(color("    6. 完整卸载 Xray", "31"))
+    print("\n    0. 退出\n")
 
 
 def menu():
     actions = {"2": "add", "3": "name-existing", "4": "remove"}
     while True:
         try:
-            print(color("\n── Xray 用户管理 ──", "36"))
-            print("\n  1. 查看所有用户\n  2. 新增用户\n  3. 给原有用户命名\n  4. 删除用户\n  5. 配置用户出口\n  6. 完整卸载 Xray")
-            print("  7. 重启 Xray 服务\n  0. 退出\n")
-            choice = input("请选择 [0–7]：").strip()
+            menu_header()
+            choice = input("  › 请选择 [0–7]：").strip()
             if choice == "0":
                 return
             if choice == "7":
-                manage("restart", progress=lambda message: print(color(message, "36"), flush=True))
+                manage("restart", progress=show_progress)
                 print()
                 continue
             if choice == "6":
@@ -817,9 +1069,7 @@ def menu():
                 if not name:
                     continue
 
-            result = manage(actions[choice], name,
-                            lambda message: print(color(message, "36"), flush=True),
-                            expected_id)
+            result = manage(actions[choice], name, show_progress, expected_id)
             if choice == "4":
                 print(color(result, "32"))
             else:
@@ -837,7 +1087,7 @@ def menu():
 
 def main():
     parser = argparse.ArgumentParser(description="管理 Xray VLESS 用户")
-    parser.add_argument("--version", action="version", version="xy 1.2.2")
+    parser.add_argument("--version", action="version", version="xy 1.3.0")
     parser.add_argument("action", nargs="?", choices=("list", "add", "remove", "name-existing"))
     parser.add_argument("name", nargs="?")
     args = parser.parse_args()
@@ -856,7 +1106,7 @@ def main():
         parser.error(NAME_HINT)
     try:
         if args.action == "list":
-            display_links(manage("list-links"))
+            display_links(manage("list-links", progress=lambda msg: print(msg, file=sys.stderr)))
             return
         result = manage(args.action, args.name, progress=lambda message: print(message, file=sys.stderr, flush=True))
         print(result)
