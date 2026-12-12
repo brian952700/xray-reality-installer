@@ -6,8 +6,8 @@ set -eu
 umask 077
 NO_COLOR_VALUE=${NO_COLOR-}
 TERM_VALUE=${TERM:-dumb}
-C_BLUE= C_GREEN= C_YELLOW= C_RED= C_RESET=
-if [ -z "$NO_COLOR_VALUE" ] && [ "$TERM_VALUE" != dumb ] && (test -t 1 || test -t 2); then
+C_BLUE='' C_GREEN='' C_YELLOW='' C_RED='' C_RESET=''
+if [ -z "$NO_COLOR_VALUE" ] && [ "$TERM_VALUE" != dumb ] && { test -t 1 || test -t 2; }; then
   C_BLUE=$(printf '\033[36m'); C_GREEN=$(printf '\033[32m')
   C_YELLOW=$(printf '\033[33m'); C_RED=$(printf '\033[31m'); C_RESET=$(printf '\033[0m')
 fi
@@ -16,9 +16,9 @@ ok() { printf '  %s✓%s %s\n' "$C_GREEN" "$C_RESET" "$*"; }
 fail() { printf '\n  %s✗%s %s\n\n' "$C_RED" "$C_RESET" "$*" >&2; exit 1; }
 run_quiet() {
   TASK_LABEL=$1; shift
-  printf '  %s…%s 正在%s，请稍候\n' "$C_BLUE" "$C_RESET" "$TASK_LABEL"
   TASK_TIMER=
   if [ -t 1 ] && [ "$TERM_VALUE" != dumb ]; then
+    printf '  %s…%s 正在%s' "$C_BLUE" "$C_RESET" "$TASK_LABEL"
     (
       elapsed=0
       while sleep 1; do
@@ -27,6 +27,8 @@ run_quiet() {
       done
     ) &
     TASK_TIMER=$!
+  else
+    printf '  正在%s…\n' "$TASK_LABEL"
   fi
   task_status=0
   "$@" </dev/null >"$STAGE/task.log" 2>&1 || task_status=$?
@@ -63,7 +65,7 @@ download_xray() {
 }
 
 ask_port() {
-  section "设置监听端口"
+  section "安装配置"
   printf "  请输入 10000–65535 的整数端口，不能为空。\n\n"
   # 从终端读取，避免 curl | sh 时把脚本内容当作输入。
   PORT=
@@ -91,17 +93,17 @@ ask_port() {
 
 ask_reality_target() {
   while :; do
-    printf '  › REALITY 目标域名 [addons.mozilla.org]：' > /dev/tty
+    printf '  %s› REALITY 目标域名 [addons.mozilla.org]：%s' "$C_BLUE" "$C_RESET" > /dev/tty
     if ! IFS= read -r DOMAIN < /dev/tty; then
       fail '无法读取 REALITY 目标域名，请在交互式终端中重新执行。'
     fi
     DOMAIN=${DOMAIN:-addons.mozilla.org}
     if [ "${#DOMAIN}" -le 253 ] && printf '%s\n' "$DOMAIN" |
         LC_ALL=C grep -Eq '^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$'; then
-      DOMAIN=$(printf '%s' "$DOMAIN" | LC_ALL=C tr 'A-Z' 'a-z')
+      DOMAIN=$(printf '%s' "$DOMAIN" | LC_ALL=C tr '[:upper:]' '[:lower:]')
       return
     fi
-    printf '  请输入域名，例如 addons.mozilla.org，可留空使用默认值。\n' > /dev/tty
+    printf '  %s!%s 请输入有效域名，回车使用默认值。\n' "$C_YELLOW" "$C_RESET" > /dev/tty
   done
 }
 
@@ -221,9 +223,10 @@ ensure_dependencies() {
 }
 
 deploy() {
-  XRAY_INSTALL_VERSION="$XRAY_VERSION" python3 - "$STAGE" "$SERVICE_MANAGER" <<'PY'
+  XRAY_INSTALL_VERSION="$XRAY_VERSION" python3 - "$STAGE" "$SERVICE_MANAGER" "$1" "$BINARY_SHA256" "$XY_SHA256" <<'PY'
 from contextlib import contextmanager
 import filecmp
+from hashlib import sha256
 import fcntl
 import json
 import os
@@ -250,7 +253,9 @@ transaction = root.parent / ".xray-install-transaction"
 journal = transaction / "journal.json"
 uninstall_pending = root.parent / ".xray-uninstall-pending"
 paths = {"binary": binary, "config": config, "service": service, "xy": xy, "owned": owned}
-manager = runpy.run_path(str(stage / "xy"))
+recover_only = sys.argv[3] == "recover"
+binary_hash, xy_hash = sys.argv[4:6]
+manager = None if recover_only else runpy.run_path(str(stage / "xy"))
 lock_wait = 30
 
 
@@ -281,11 +286,15 @@ def command(*args, check=True, capture=False, timeout=45):
     )
 
 
-def active():
+def active(*, restoring=False):
+    if not restoring and manager and service.exists():
+        return manager["checked_running"]("systemd" if systemd else "openrc")
     args = ("systemctl", "is-active", "xray.service") if systemd else ("rc-service", "xray", "status")
     result = command(*args, check=False, capture=True, timeout=5)
     if systemd and result.stdout.strip() in {"activating", "deactivating", "reloading"}:
         raise RuntimeError("Xray 服务正在切换状态，请稍后重试。")
+    if not systemd and service.exists() and result.returncode not in {0, 3, 16, 32, 64}:
+        raise RuntimeError("OpenRC 状态不明确，请检查 rc-service xray status 后重试。")
     if systemd and result.returncode not in {0, 3, 4}:
         raise RuntimeError(result.stderr.strip() or "无法查询 Xray 服务状态。")
     return result.returncode == 0
@@ -372,9 +381,9 @@ def restore():
     if saved["service_changed"]:
         if systemd:
             command("systemctl", "stop", "xray.service", check=False)
-            if active():
+            if active(restoring=True):
                 raise RuntimeError("回滚前无法停止 Xray 服务。")
-        elif service.exists() and active():
+        elif service.exists() and active(restoring=True):
             service_action("stop")
     if saved["boot_change"] and service.exists() and boot_enabled() != saved["enabled"]:
         set_boot(saved["enabled"])
@@ -424,9 +433,40 @@ def refuse_downgrade():
             raise ValueError(f"当前 Xray {display} 高于安装器版本 {pinned}，已停止以避免降级。")
 
 
+def digest(path):
+    result = sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            result.update(block)
+    return result.hexdigest()
+
+
 def wait_for_service(port):
-    manager["wait_for_listener"]([port], timeout=12)
-    if not active():
+    checker = manager
+    if not checker and xy.is_file() and not xy.is_symlink() and digest(xy) in {
+            xy_hash, "d30cfa98420e7ea38012e0f334ab62e431db211a98265e86437c3aee3e38e283"}:
+        checker = runpy.run_path(str(xy))
+    if checker:
+        checker["wait_for_listener"]([port], timeout=12)
+    else:
+        # Offline recovery can predate xy. Verify the restored service and
+        # wait for the TCP listener without importing unverified local code.
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            for table in (Path("/proc/net/tcp"), Path("/proc/net/tcp6")):
+                if not table.is_file():
+                    continue
+                with table.open(encoding="ascii") as source:
+                    if any(len(row) > 3 and row[3] == "0A" and row[1].endswith(f":{port:04X}")
+                           for row in map(str.split, source)):
+                        break
+            else:
+                time.sleep(0.25)
+                continue
+            break
+        else:
+            raise RuntimeError(f"恢复后未检测到 TCP {port} 监听。")
+    if not active(restoring=recover_only):
         raise RuntimeError("检测到监听后，Xray 服务仍未保持运行。")
 
 
@@ -471,6 +511,9 @@ def update():
             shutil.rmtree(transaction)
             sync_dir(transaction.parent)
 
+    if recover_only and not (root / ".users-pending.json").exists():
+        return
+
     for target in paths.values():
         if target.is_symlink() or (target.exists() and not target.is_file()):
             raise RuntimeError(f"安装路径不是普通文件：{target}")
@@ -481,21 +524,34 @@ def update():
             raise RuntimeError("现有 Xray 服务不属于此安装器。")
     if owned.exists() and owned.read_text(encoding="utf-8").strip() != owner:
         raise RuntimeError("Xray 安装目录的归属标记不匹配。")
+    if recover_only:
+        if xy.is_file() and digest(xy) == xy_hash:
+            runpy.run_path(str(xy))["recover_users"](lambda msg: print("  " + msg, flush=True))
+        return
     if xy.exists() and not manager["xy_is_owned"]():
         raise RuntimeError("现有 /usr/local/bin/xy 不属于此安装器。")
 
+    if root.exists() and not owned.exists() and not service.exists():
+        unmanaged = [item for item in root.iterdir() if item.name != ".users.lock"]
+        if unmanaged:
+            raise RuntimeError("安装目录已有文件，缺少服务定义和归属标记，已停止以保护原目录。")
+    manager["recover_users"](lambda msg: print("  " + msg, flush=True))
     previous_install = config.exists()
     candidate = config if previous_install else stage / "config.json"
     if not candidate.exists():
         raise RuntimeError("没有可用的配置，请重新运行安装并输入端口。")
     port = inbound_port(candidate)
-    print("  正在验证 Xray 配置…", flush=True)
-    command(str(stage / "xray"), "run", "-test", "-c", str(candidate), timeout=20)
+    staged_binary = stage / "xray"
+    executable = staged_binary if staged_binary.is_file() else binary
+    if not executable.is_file() or digest(executable) != binary_hash:
+        raise RuntimeError("Xray 程序校验失败或文件已变化，请重试。")
+    manager["validate_config"](executable, candidate, manager["show_progress"])
+    manager["show_progress"]("✓ 配置验证通过")
 
     staged_marker = stage / "owned"
     staged_marker.write_text(owner + "\n", encoding="utf-8")
     desired = {
-        "binary": (binary, stage / "xray", 0o755),
+        "binary": (binary, executable, 0o755),
         "xy": (xy, stage / "xy", 0o755),
         "owned": (owned, staged_marker, 0o600),
     }
@@ -506,10 +562,10 @@ def update():
 
     changes = {
         key: item for key, item in desired.items()
-        if not item[0].exists() or not filecmp.cmp(item[0], item[1], shallow=False)
+        if not item[0].exists() or (item[0] != item[1] and not filecmp.cmp(item[0], item[1], shallow=False))
         or item[0].stat().st_mode & 0o777 != item[2]
     }
-    if binary.exists() and "binary" in changes:
+    if binary.exists() and "binary" in changes and executable != binary:
         refuse_downgrade()
     was_active = active()
     was_enabled = boot_enabled()
@@ -519,6 +575,8 @@ def update():
     restart_needed = was_active and "binary" in changes
     service_changed = start_needed or restart_needed
     boot_change = start_needed and not was_enabled
+    if not changes and not service_changed:
+        manager["show_progress"]("✓ 已是当前版本，文件无变化，未重启服务。")
     if changes or service_changed:
         try:
             prepare_journal(
@@ -536,7 +594,7 @@ def update():
                     service_action("restart" if was_active else "start")
                     print(f"  正在检查 TCP {port} 监听…", flush=True)
                     wait_for_service(port)
-                    print("  ✓ Xray 监听端口已就绪。", flush=True)
+                    manager["show_progress"](f"✓ Xray 已{operation}，监听端口已就绪。")
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
                     if systemd:
                         try:
@@ -561,8 +619,11 @@ def update():
     print(f"\n── {'升级完成' if previous_install else '安装完成'} ──\n")
     print(f"  监听端口    {port} / TCP")
     print(f"  配置文件    {config}")
+    if not previous_install:
+        print("  初始用户    admin")
     print("  用户管理    xy（也可运行 /usr/local/bin/xy）")
-    print(f"  服务状态    {'运行中' if was_active or service_changed else '保持停止'}")
+    state_text = manager["color"]("● 运行中", "32") if was_active or service_changed else manager["color"]("● 保持停止", "33")
+    print(f"  服务状态    {state_text}")
     print(f"  开机自启    {'启用' if was_enabled or boot_change else '保持关闭'}")
     print(f"  请在主机防火墙和云安全组放行 TCP {port}。", flush=True)
 
@@ -583,30 +644,52 @@ except (Exception, KeyboardInterrupt) as error:
 PY
 }
 
-interrupted_first_install() {
-  journal=/opt/.xray-install-transaction/journal.json
-  [ -f "$journal" ] && command -v python3 >/dev/null 2>&1 &&
-    python3 -c 'import json, sys
-with open(sys.argv[1], encoding="utf-8") as source:
-    sys.exit(0 if json.load(source)["files"].get("config") is False else 1)' "$journal" 2>/dev/null
+verified_file() {
+  [ -f "$1" ] && [ ! -L "$1" ] &&
+    printf '%s  %s\n' "$2" "$1" | sha256sum -c - >/dev/null 2>&1
+}
+
+prepare_files() {
+  if [ -x /opt/xray/xray ] && verified_file /opt/xray/xray "$BINARY_SHA256"; then
+    ok "Xray $XRAY_VERSION 已校验，跳过下载和解压"
+  else
+    download_xray
+    verified_file "$STAGE/xray.zip" "$XRAY_SHA256" || fail 'Xray 压缩包校验失败。'
+    unzip -q "$STAGE/xray.zip" xray -d "$STAGE" || fail 'Xray 解压失败。'
+    chmod 755 "$STAGE/xray"
+  fi
+  if verified_file /usr/local/bin/xy "$XY_SHA256"; then
+    cp /usr/local/bin/xy "$STAGE/xy"
+    ok '用户管理脚本已校验，跳过下载'
+  else
+    run_quiet '下载用户管理脚本' curl -fsSL --retry 2 --retry-max-time 40 \
+      --connect-timeout 10 --max-time 25 "$XY_URL" -o "$STAGE/xy"
+  fi
+  verified_file "$STAGE/xy" "$XY_SHA256" || fail '用户管理脚本校验失败。'
+  python3 "$STAGE/xy" --help >/dev/null || fail '用户管理脚本验证失败。'
 }
 
 main() {
   printf '\n%s╭──────────────────────────────────────────╮\n│          Xray · REALITY 安装助手          │\n╰──────────────────────────────────────────╯%s\n' "$C_BLUE" "$C_RESET"
   [ "$(id -u)" -eq 0 ] || fail '请使用 root 执行。'
   [ -r /etc/os-release ] || fail '无法识别系统。'
+  # shellcheck source=/dev/null
   . /etc/os-release
   section '[1/5] 检查运行环境'
   case "$ID" in
     alpine)
-      [ -d /run/openrc ] && command -v rc-service >/dev/null 2>&1 || fail '需要运行 OpenRC 的 Alpine 主机。'
+      if [ ! -d /run/openrc ] || ! command -v rc-service >/dev/null 2>&1; then
+        fail '需要运行 OpenRC 的 Alpine 主机。'
+      fi
       SERVICE_MANAGER=openrc
       ;;
     debian)
       MAJOR=${VERSION_ID%%.*}
       case "$MAJOR" in ''|*[!0-9]*) fail '无法识别 Debian 版本。';; esac
       [ "$MAJOR" -ge 12 ] || fail '仅支持 Debian 12 及以上版本。'
-      [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 || fail '需要运行 systemd 的 Debian 主机。'
+      if [ ! -d /run/systemd/system ] || ! command -v systemctl >/dev/null 2>&1; then
+        fail '需要运行 systemd 的 Debian 主机。'
+      fi
       SERVICE_MANAGER=systemd
       ;;
     *) fail "暂不支持此系统：$ID" ;;
@@ -614,15 +697,19 @@ main() {
   case "$(uname -m)" in
     x86_64|amd64)
       XRAY_ARCH=64
+      BINARY_SHA256=e87bce586acdb9136aa5b1f1d9c8db9f1ea1d145b6d86368c7f6f662f9f6a66d
       XRAY_SHA256=b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82 ;;
     aarch64|arm64)
       XRAY_ARCH=arm64-v8a
+      BINARY_SHA256=c2d1e66a130556d32089adcf38202fcb6f9027e41fb456cc2cda9a5fabdc093a
       XRAY_SHA256=64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be ;;
     armv7*)
       XRAY_ARCH=arm32-v7a
+      BINARY_SHA256=71ee3e29e884f7ed4bce2c1b28851db2bcf38306addc72edfbb8ec02e203caea
       XRAY_SHA256=19c51e08a6562705fb1cb032a84fd87df21d7e27b194f035be7e754dbe3a97b3 ;;
     s390x)
       XRAY_ARCH=s390x
+      BINARY_SHA256=8eeaab8dd570aea624d962ccddea2531689e271da821636645ec8d8dded90695
       XRAY_SHA256=5657912fbd7429d8a0202dccd8815a297fe49d009216a5359af238ebb6f0db4c ;;
     *) fail "不支持的 CPU 架构：$(uname -m)" ;;
   esac
@@ -632,35 +719,43 @@ main() {
   trap 'stop_task_timer; rm -rf "$STAGE"' EXIT
   trap 'exit 1' HUP INT TERM
 
-  if interrupted_first_install || [ ! -f /opt/xray/config.json ]; then
+  XRAY_VERSION=v26.11.9
+  XRAY_URL="https://github.com/XTLS/Xray-core/releases/download/$XRAY_VERSION/Xray-linux-$XRAY_ARCH.zip"
+  XY_URL='https://raw.githubusercontent.com/brian952700/xray-reality-installer/d0ce0dcc75258d6200c05029f4b25c43116131d9/xray-users.py'
+  XY_SHA256='b3abe6e4ee6835f32b0f6cbc98c941a0a2d7448b050b9415b4fb7ce2ca31e28f'
+
+  deps_checked=no
+  if [ -d /opt/.xray-install-transaction ] || [ -f /opt/xray/.users-pending.json ]; then
+    if ! command -v python3 >/dev/null 2>&1; then
+      ensure_dependencies
+      deps_checked=yes
+    fi
+    deploy recover
+  fi
+
+  if [ ! -f /opt/xray/config.json ]; then
     ask_port
     ask_reality_target
     make_initial_config
   else
-    ok '检测到已有安装，将保留现有端口和用户'
+    ok '保留已有端口、目标域名、用户和出口配置'
   fi
 
   section '[2/5] 检查所需依赖'
-  ensure_dependencies
+  if [ "$deps_checked" = no ]; then
+    ensure_dependencies
+  else
+    ok '所需依赖已检查'
+  fi
 
-  section '[3/5] 下载并校验文件'
-  XRAY_VERSION=v26.11.9
-  XRAY_URL="https://github.com/XTLS/Xray-core/releases/download/$XRAY_VERSION/Xray-linux-$XRAY_ARCH.zip"
-  XY_URL='https://raw.githubusercontent.com/brian952700/xray-reality-installer/a76410f83b1dbe137dcdedad7a284d7cfb3814b0/xray-users.py'
-  XY_SHA256='d30cfa98420e7ea38012e0f334ab62e431db211a98265e86437c3aee3e38e283'
-  download_xray
-  run_quiet '下载用户管理脚本' curl -fsSL --retry 2 --retry-max-time 40 --connect-timeout 10 --max-time 25 "$XY_URL" -o "$STAGE/xy"
-  printf '%s  %s\n' "$XRAY_SHA256" "$STAGE/xray.zip" "$XY_SHA256" "$STAGE/xy" > "$STAGE/checksums"
-  run_quiet '校验 SHA-256' sha256sum -c "$STAGE/checksums"
-  run_quiet '解压 Xray' unzip -q "$STAGE/xray.zip" xray -d "$STAGE"
-  chmod 755 "$STAGE/xray"
-  run_quiet '验证用户管理脚本' python3 "$STAGE/xy" --help
+  section '[3/5] 校验本地文件，按需下载'
+  prepare_files
   write_service
 
   section '[4/5] 验证配置并更新服务'
-  deploy
+  deploy install
 
-  section '[5/5] 用户连接链接'
+  section '[5/5] 用户与连接链接'
   if [ ! -f "$STAGE/show-links" ]; then
     printf '  运行 xy 可查看现有用户和连接链接。\n'
   elif ! /usr/local/bin/xy list; then
